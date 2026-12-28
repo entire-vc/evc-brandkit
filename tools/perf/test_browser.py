@@ -18,6 +18,11 @@ import zlib
 import measure
 
 
+def fixture_origin(server):
+    # Chromium resolves names under .localhost to loopback without DNS.
+    return f"http://browser-fixture.localhost:{server.server_port}"
+
+
 def png(width, height):
     rng = random.Random(42)
     rows = b"".join(b"\0" + rng.randbytes(width * 3) for _ in range(height))
@@ -47,17 +52,18 @@ class BrowserControls(unittest.TestCase):
             (Path(tmp) / 'index.html').write_text('<meta name="viewport" content="width=device-width,initial-scale=1">'
                 '<h1>Failed script control</h1><script src="broken.js"></script>')
             server = ThreadingHTTPServer(('127.0.0.1', 0), partial(AbortedScriptHandler, directory=tmp))
+            url = fixture_origin(server) + "/"
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
                 with sync_playwright() as p:
                     browser = p.chromium.launch()
-                    result = measure.one_run(browser, f'http://127.0.0.1:{server.server_port}/', 'scroll', 4, mobile=True)
+                    result = measure.one_run(browser, url, 'scroll', 4, mobile=True)
                     self.assertIn('resource transfers failed', result.get('error', ''), result)
-                    scoped = measure.one_run(browser, f'http://127.0.0.1:{server.server_port}/', 'scroll', 4,
+                    scoped = measure.one_run(browser, url, 'scroll', 4,
                         mobile=True, excluded_resource_paths=['/broken.js'])
                     self.assertNotIn('error', scoped, scoped)
-                    live = measure.one_run(browser, f'http://127.0.0.1:{server.server_port}/', 'scroll', 4,
+                    live = measure.one_run(browser, url, 'scroll', 4,
                         mobile=True, third_party=True, excluded_resource_paths=['/broken.js'])
                     self.assertIn('resource transfers failed', live.get('error', ''), live)
                     browser.close()
@@ -73,16 +79,17 @@ class BrowserControls(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "index.html").write_text('<h1>Observer control</h1>')
             server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=tmp))
+            url = fixture_origin(server) + "/"
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
                 with sync_playwright() as p:
                     browser = p.chromium.launch()
-                    result = measure.one_run(browser, f"http://127.0.0.1:{server.server_port}/", "scroll", 4, mobile=True)
+                    result = measure.one_run(browser, url, "scroll", 4, mobile=True)
                     self.assertIn("viewport differs", result.get("error", ""), result)
                     for observer in ("cls", "longtask"):
                         with patch.object(measure, "INIT_JS", measure.INIT_JS + f"\nwindow.__perf.observers.{observer} = false;"):
-                            result = measure.one_run(browser, f"http://127.0.0.1:{server.server_port}/", "scroll", 4, mobile=True)
+                            result = measure.one_run(browser, url, "scroll", 4, mobile=True)
                         self.assertIn("instrumentation unavailable", result.get("error", ""), result)
                     browser.close()
                 print("RED: missing CLS/long-task instrumentation produces an error, never zero metrics")
@@ -110,7 +117,7 @@ class BrowserControls(unittest.TestCase):
             try:
                 with sync_playwright() as p:
                     browser = p.chromium.launch()
-                    result = measure.one_run(browser, f"http://127.0.0.1:{server.server_port}/", "scroll", 4, mobile=True)
+                    result = measure.one_run(browser, fixture_origin(server) + "/", "scroll", 4, mobile=True)
                     browser.close()
                 self.assertNotIn("error", result, result)
                 self.assertGreater(result["images_kb"], 1000, result)
@@ -122,6 +129,8 @@ class BrowserControls(unittest.TestCase):
                 thread.join()
 
     def test_mobile_heavy_image_red_then_green(self):
+        from playwright.sync_api import Page
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "hero.png").write_bytes(png(600, 600))
@@ -130,14 +139,30 @@ class BrowserControls(unittest.TestCase):
             server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=tmp))
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            url = f"http://127.0.0.1:{server.server_port}"
+            url = fixture_origin(server)
             budget, report = root / "budget.json", root / "report.json"
             budget.write_text(json.dumps({"mobile": {"screens": {"home": {"path": "/", "hard": {
                 "lcp_ms": 2500, "cls": .1, "tbt_ms": 200, "images_kb": 100, "js_kb": 10}}}}}))
             args = ["measure.py", "--mode", "mobile", "--base-url", url,
                     "--budget", str(budget), "--out", str(report)]
+            wait_for_timeout = Page.wait_for_timeout
+            mobile_load_windows = 0
+
+            def wait_for_fixture_paint(page, timeout):
+                nonlocal mobile_load_windows
+                if timeout != 10000:
+                    return wait_for_timeout(page, timeout)
+                mobile_load_windows += 1
+                # mock: external browser timing boundary. The fixture has one
+                # local image and no late scripts or style changes.
+                page.wait_for_function("() => window.__perf.lcp > 0", timeout=10000)
+
             try:
-                with patch.object(sys, "argv", args), contextlib.redirect_stdout(io.StringIO()):
+                with (
+                    patch.object(sys, "argv", args),
+                    patch.object(Page, "wait_for_timeout", wait_for_fixture_paint),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
                     status = measure.main()
                 data = json.loads(report.read_text())
                 self.assertEqual(status, 1, data)
@@ -149,9 +174,14 @@ class BrowserControls(unittest.TestCase):
                     self.assertEqual(run['viewport']['dpr'], 2)
                 print('RED: mobile393/4G/CPU4; five runs; heavy hero >1000KB; CLI exit=1')
                 (root / 'hero.png').write_bytes(png(20, 20))
-                with patch.object(sys, "argv", args), contextlib.redirect_stdout(io.StringIO()):
+                with (
+                    patch.object(sys, "argv", args),
+                    patch.object(Page, "wait_for_timeout", wait_for_fixture_paint),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
                     status = measure.main()
                 self.assertEqual(status, 0, report.read_text())
+                self.assertEqual(mobile_load_windows, 10)
                 print('GREEN: same mobile profile; small hero; five runs; CLI exit=0')
             finally:
                 server.shutdown()
@@ -168,7 +198,7 @@ class BrowserControls(unittest.TestCase):
             server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=tmp))
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            url = f"http://127.0.0.1:{server.server_port}"
+            url = fixture_origin(server)
             budget = root / "budget.json"
             budget.write_text(json.dumps({"screens": {"home": {"hard": {
                 "images_kb": 10, "images_2x_kb": 10}}}}))
